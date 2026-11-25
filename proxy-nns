@@ -17,6 +17,7 @@ if [ "$EUID" -ne 0 ]; then
 fi
 
 REAL_USER=${SUDO_USER}
+REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
 
 while true; do
   ID=$(tr -dc 'a-z0-9' < /dev/urandom | head -c 8)
@@ -85,7 +86,14 @@ mkdir -p /etc/netns/$NS
 echo "nameserver 1.1.1.1" > /etc/netns/$NS/resolv.conf
 
 echo "[4] Launching command from $REAL_USER: ${CMD[*]}"
-ip netns exec $NS sudo -u $REAL_USER -E env \
+ip netns exec $NS sudo -u "$REAL_USER" -E env \
+  -u XDG_CONFIG_HOME \
+  -u XDG_DATA_HOME \
+  -u XDG_CACHE_HOME \
+  -u XDG_STATE_HOME \
+  HOME="$REAL_HOME" \
+  USER="$REAL_USER" \
+  LOGNAME="$REAL_USER" \
   DISPLAY="$__DISP" \
   WAYLAND_DISPLAY="$__WAY" \
   XDG_RUNTIME_DIR="$__XDG" \
