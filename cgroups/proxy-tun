@@ -5,6 +5,7 @@ set -euo pipefail
 SOCKS_PROXY="socks5://127.0.0.1:2080"
 TUN2SOCKS_BIN="/usr/local/bin/tun2socks"
 TUN_DEV="tun0"
+MTU="1350"
 TUN_IP="198.18.0.1/24"
 FWMARK="0x200"
 RT_TABLE="200"
@@ -30,16 +31,17 @@ up() {
   ip link del "$TUN_DEV" 2>/dev/null || true
   ip tuntap add mode tun dev "$TUN_DEV"
   ip addr add "$TUN_IP" dev "$TUN_DEV"
-  ip link set dev "$TUN_DEV" up
+  ip link set dev "$TUN_DEV" mtu "$MTU" up
 
-  sysctl -qw "net.ipv4.conf.${TUN_DEV}.rp_filter=2"
-  sysctl -qw "net.ipv4.conf.${TUN_DEV}.route_localnet=1"
+sysctl -qw "net.ipv4.conf.all.rp_filter=2"
+sysctl -qw "net.ipv4.conf.${TUN_DEV}.rp_filter=2"
+sysctl -qw "net.ipv4.conf.${TUN_DEV}.route_localnet=1"
 
   if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
     firewall-cmd --zone=trusted --change-interface="$TUN_DEV" >/dev/null 2>&1 || true
   fi
 
-  "$TUN2SOCKS_BIN" -device "$TUN_DEV" -proxy "$SOCKS_PROXY" >/var/log/tun2socks-cgroup.log 2>&1 &
+  "$TUN2SOCKS_BIN" -device "$TUN_DEV" -proxy "$SOCKS_PROXY" -mtu "$MTU" >/var/log/tun2socks-cgroup.log 2>&1 &
   echo $! > "$PID_FILE"
 
   ip rule del fwmark "$FWMARK" table "$RT_TABLE" 2>/dev/null || true
@@ -90,6 +92,12 @@ table inet proxy_cgroup {
     type nat hook postrouting priority srcnat; policy accept;
     meta nfproto ipv4 oifname "${TUN_DEV}" masquerade
   }
+
+  chain mangle_output {
+    type filter hook output priority mangle; policy accept;
+    oifname "${TUN_DEV}" tcp flags syn tcp option maxseg size set rt mtu
+  }
+
 }
 NFT
 
