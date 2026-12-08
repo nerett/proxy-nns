@@ -6,6 +6,7 @@ SOCKS_PROXY="socks5://127.0.0.1:2080"
 TUN2SOCKS_BIN="/usr/local/bin/tun2socks"
 TUN_DEV="tun0"
 MTU="1350"
+UDP_TIMEOUT="5m"
 TUN_IP="198.18.0.1/24"
 FWMARK="0x200"
 RT_TABLE="200"
@@ -41,7 +42,7 @@ sysctl -qw "net.ipv4.conf.${TUN_DEV}.route_localnet=1"
     firewall-cmd --zone=trusted --change-interface="$TUN_DEV" >/dev/null 2>&1 || true
   fi
 
-  "$TUN2SOCKS_BIN" -device "$TUN_DEV" -proxy "$SOCKS_PROXY" -mtu "$MTU" >/var/log/tun2socks-cgroup.log 2>&1 &
+  "$TUN2SOCKS_BIN" -device "$TUN_DEV" -proxy "$SOCKS_PROXY" -mtu "$MTU" -udp-timeout "$UDP_TIMEOUT" -tcp-auto-tuning >/var/log/tun2socks-cgroup.log 2>&1 &
   echo $! > "$PID_FILE"
 
   ip rule del fwmark "$FWMARK" table "$RT_TABLE" 2>/dev/null || true

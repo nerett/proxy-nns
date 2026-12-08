@@ -7,6 +7,8 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Final, NoReturn
 
@@ -14,6 +16,11 @@ SOCK_DIR_NAME: Final = "proxy-join"
 SOCK_FILE: Final = "join.sock"
 TUN_FLAGS_PATH: Final = Path("/sys/class/net/tun0/flags")
 FLATPAK_INFO_PATH: Final = Path("/.flatpak-info")
+
+ADOPT_TIMEOUT_SEC: Final = 15.0
+ADOPT_POLL_INTERVAL_SEC: Final = 0.2
+ADOPT_CLOCK_SKEW_SEC: Final = 1.0
+FLATPAK_SCOPE_GLOB: Final = "app-flatpak-*.scope"
 
 FLATPAK_VALUE_OPTS: Final = frozenset({
     "--arch", "--branch", "--command", "--cwd", "--env", "--env-fd",
@@ -52,6 +59,50 @@ def self_cgroup_procs() -> Path:
     raise RuntimeError("cgroup v2 path not found in /proc/self/cgroup")
 
 
+def is_flatpak_pid(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/root/.flatpak-info").exists()
+    except OSError:
+        return False
+
+
+def move_scope_procs(scope: Path, procs_path: Path) -> None:
+    try:
+        pids = (scope / "cgroup.procs").read_text(encoding="ascii").split()
+    except OSError:
+        return
+
+    for pid in pids:
+        try:
+            procs_path.write_text(f"{pid}\n", encoding="ascii")
+        except OSError:
+            pass
+
+
+def adopt_flatpak_subsandboxes(procs_path: Path, started_at: float) -> None:
+    app_slice = procs_path.parents[2]  # .../app.slice
+    ignored_scopes: set[str] = set()
+    deadline = time.monotonic() + ADOPT_TIMEOUT_SEC
+
+    while time.monotonic() < deadline:
+        for scope in app_slice.glob(FLATPAK_SCOPE_GLOB):
+            if scope.name in ignored_scopes:
+                continue
+
+            try:
+                is_stale = scope.stat().st_mtime < started_at - ADOPT_CLOCK_SKEW_SEC
+            except OSError:
+                continue
+
+            if is_stale:
+                ignored_scopes.add(scope.name)
+                continue
+
+            move_scope_procs(scope, procs_path)
+
+        time.sleep(ADOPT_POLL_INTERVAL_SEC)
+
+
 def handle_client(conn: socket.socket, uid: int, procs_path: Path) -> None:
     ucred_size = struct.calcsize("3i")
     try:
@@ -62,7 +113,17 @@ def handle_client(conn: socket.socket, uid: int, procs_path: Path) -> None:
             return
 
         ensure_tun0_up()
+        from_flatpak = is_flatpak_pid(pid)
+        started_at = time.time()
         procs_path.write_text(f"{pid}\n", encoding="ascii")
+
+        if from_flatpak:
+            threading.Thread(
+                target=adopt_flatpak_subsandboxes,
+                args=(procs_path, started_at),
+                daemon=True,
+            ).start()
+
         conn.sendall(b"OK\n")
     except Exception as exc:
         try:
@@ -116,9 +177,8 @@ def flatpak_default_command(ref: str, scope_flags: list[str]) -> str:
         sys.exit(f"{SCRIPT_NAME}: flatpak info failed for {ref} (exit {exc.returncode})")
 
     for line in metadata.splitlines():
-        if line.startswith("command="):
-            if cmd := line.split("=", 1)[1].strip():
-                return cmd
+        if line.startswith("command=") and (cmd := line.split("=", 1)[1].strip()):
+            return cmd
 
     sys.exit(f"{SCRIPT_NAME}: cannot find entrypoint command= for {ref}")
 
