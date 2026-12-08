@@ -187,69 +187,59 @@ def rewrite_flatpak_cmd(args: list[str]) -> list[str] | None:
     if FLATPAK_INFO_PATH.exists() or Path(args[0]).name != "flatpak":
         return None
 
-    scope_flags: list[str] = []
-    run_idx = 1
-    while run_idx < len(args) and args[run_idx].startswith("-"):
-        opt = args[run_idx]
-        if opt in {"--user", "--system"} or opt.startswith("--installation="):
-            scope_flags.append(opt)
-        elif opt == "--installation" and run_idx + 1 < len(args):
-            scope_flags.extend((opt, args[run_idx + 1]))
-            run_idx += 2
-            continue
-        run_idx += 1
-
-    if run_idx >= len(args) or args[run_idx] != "run":
-        return None
-
-    idx = run_idx + 1
+    it = iter(args[1:])
+    prefix, scope_flags, clean_opts = [args[0]], [], []
     cmd_override: str | None = None
-    clean_opts: list[str] = []
+    seen_run = False
 
-    while idx < len(args):
-        arg = args[idx]
-        if arg == "--":
-            idx += 1
-            break
-        if arg.startswith("--command="):
-            cmd_override = arg.split("=", 1)[1]
-            idx += 1
-            continue
-        if arg == "--command" and idx + 1 < len(args):
-            cmd_override = args[idx + 1]
-            idx += 2
-            continue
-        if not arg.startswith("-"):
-            break
-
-        clean_opts.append(arg)
-        if arg in {"--user", "--system"} or arg.startswith("--installation="):
-            scope_flags.append(arg)
-        elif arg == "--installation" and idx + 1 < len(args):
-            scope_flags.extend((arg, args[idx + 1]))
-
-        if arg in FLATPAK_VALUE_OPTS and idx + 1 < len(args):
-            clean_opts.append(args[idx + 1])
-            idx += 2
-            continue
-        idx += 1
-
-    if idx >= len(args):
+    for arg in it:
+        match (seen_run, arg):
+            case (False, "run"):
+                seen_run = True
+                prefix.append(arg)
+            case (False, opt) if not opt.startswith("-"):
+                return None
+            case (True, "--"):
+                ref = next(it, None)
+                break
+            case (True, opt) if not opt.startswith("-"):
+                ref = opt
+                break
+            case (True, opt) if opt.startswith("--command="):
+                cmd_override = opt.split("=", 1)[1]
+            case (True, "--command"):
+                cmd_override = next(it, None)
+            case (_, "--user" | "--system") | (_, _) if arg.startswith("--installation="):
+                scope_flags.append(arg)
+                (clean_opts if seen_run else prefix).append(arg)
+            case (_, "--installation"):
+                target = clean_opts if seen_run else prefix
+                target.append(arg)
+                if (val := next(it, None)) is not None:
+                    scope_flags.append(val)
+                    target.append(val)
+            case (True, opt) if opt in FLATPAK_VALUE_OPTS:
+                clean_opts.append(opt)
+                if (val := next(it, None)) is not None:
+                    clean_opts.append(val)
+            case _:
+                (clean_opts if seen_run else prefix).append(arg)
+    else:
         return None
 
-    ref = args[idx]
-    app_args = args[idx + 1 :]
-    entrypoint = cmd_override or flatpak_default_command(ref, scope_flags)
+    if ref is None:
+        return None
 
+    entrypoint = cmd_override or flatpak_default_command(ref, scope_flags)
     return [
-        *args[: run_idx + 1],
+        *prefix,
         "--filesystem=xdg-run/proxy-join",
         "--filesystem=/opt/proxy:ro",
         f"--command=/opt/proxy/{SCRIPT_NAME}",
         *clean_opts,
         ref,
         entrypoint,
-        *app_args,
+        *it,
     ]
 
 
