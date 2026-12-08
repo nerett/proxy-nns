@@ -1,0 +1,11 @@
+[Unit]
+Description=Proxy cgroup anchor and join helper
+
+[Service]
+Slice=app-proxy.slice
+Delegate=yes
+ExecStart=/opt/proxy/proxy-cg --daemon
+Restart=always
+
+[Install]
+WantedBy=default.target

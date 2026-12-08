@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import os
+import socket
+import struct
+import subprocess
+import sys
+from pathlib import Path
+from typing import Final, NoReturn
+
+SOCK_DIR_NAME: Final = "proxy-join"
+SOCK_FILE: Final = "join.sock"
+TUN_FLAGS_PATH: Final = Path("/sys/class/net/tun0/flags")
+FLATPAK_INFO_PATH: Final = Path("/.flatpak-info")
+
+FLATPAK_VALUE_OPTS: Final = frozenset({
+    "--arch", "--branch", "--command", "--cwd", "--env", "--env-fd",
+    "--filesystem", "--installation", "--own-name", "--talk-name",
+    "--system-own-name", "--system-talk-name", "--add-policy",
+    "--remove-policy", "--device", "--socket", "--share", "--unshare",
+    "--app-path", "--usr-path", "--runtime", "--runtime-version",
+    "--commit", "--parent-pid", "--instance-id-fd", "--a11y-own-name",
+    "--persist",
+})
+
+SCRIPT_NAME: Final = Path(__file__).stem
+
+
+def runtime_dir() -> Path:
+    if xdg := os.environ.get("XDG_RUNTIME_DIR"):
+        return Path(xdg)
+    return Path(f"/run/user/{os.getuid()}")
+
+
+def ensure_tun0_up() -> None:
+    try:
+        flags = int(TUN_FLAGS_PATH.read_text(encoding="ascii").strip(), 16)
+    except FileNotFoundError as exc:
+        raise RuntimeError("tun0 not found (run: sudo proxy-tun up)") from exc
+
+    if not (flags & 1):
+        raise RuntimeError("tun0 is down (run: sudo proxy-tun up)")
+
+
+def self_cgroup_procs() -> Path:
+    for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines():
+        if line.startswith("0::"):
+            rel = line[3:].lstrip("/")
+            return Path("/sys/fs/cgroup") / rel / "cgroup.procs"
+    raise RuntimeError("cgroup v2 path not found in /proc/self/cgroup")
+
+
+def handle_client(conn: socket.socket, uid: int, procs_path: Path) -> None:
+    ucred_size = struct.calcsize("3i")
+    try:
+        creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, ucred_size)
+        pid, peer_uid, _ = struct.unpack("3i", creds)
+        if peer_uid != uid:
+            conn.sendall(b"ERR unauthorized\n")
+            return
+
+        ensure_tun0_up()
+        procs_path.write_text(f"{pid}\n", encoding="ascii")
+        conn.sendall(b"OK\n")
+    except Exception as exc:
+        try:
+            conn.sendall(f"ERR {exc}\n".encode("utf-8", errors="replace"))
+        except OSError:
+            pass
+
+
+def run_daemon() -> NoReturn:
+    uid = os.getuid()
+    sock_dir = runtime_dir() / SOCK_DIR_NAME
+    sock_path = sock_dir / SOCK_FILE
+    procs_path = self_cgroup_procs()
+
+    sock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    sock_dir.chmod(0o700)
+    sock_path.unlink(missing_ok=True)
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+        srv.bind(str(sock_path))
+        sock_path.chmod(0o600)
+        srv.listen(64)
+
+        while True:
+            conn, _ = srv.accept()
+            with conn:
+                handle_client(conn, uid, procs_path)
+
+
+def join_proxy_cgroup() -> None:
+    sock_path = runtime_dir() / SOCK_DIR_NAME / SOCK_FILE
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.connect(str(sock_path))
+            with sock.makefile("r", encoding="utf-8", errors="replace") as reader:
+                reply = reader.readline().strip()
+    except OSError as exc:
+        sys.exit(f"{SCRIPT_NAME}: cannot connect to {sock_path}: {exc}")
+
+    if reply != "OK":
+        sys.exit(f"{SCRIPT_NAME}: {reply or 'empty response from daemon'}")
+
+
+def flatpak_default_command(ref: str, scope_flags: list[str]) -> str:
+    try:
+        metadata = subprocess.check_output(
+            ["flatpak", "info", "-m", *scope_flags, ref],
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f"{SCRIPT_NAME}: flatpak info failed for {ref} (exit {exc.returncode})")
+
+    for line in metadata.splitlines():
+        if line.startswith("command="):
+            if cmd := line.split("=", 1)[1].strip():
+                return cmd
+
+    sys.exit(f"{SCRIPT_NAME}: cannot find entrypoint command= for {ref}")
+
+
+def rewrite_flatpak_cmd(args: list[str]) -> list[str] | None:
+    if FLATPAK_INFO_PATH.exists() or Path(args[0]).name != "flatpak":
+        return None
+
+    scope_flags: list[str] = []
+    run_idx = 1
+    while run_idx < len(args) and args[run_idx].startswith("-"):
+        opt = args[run_idx]
+        if opt in {"--user", "--system"} or opt.startswith("--installation="):
+            scope_flags.append(opt)
+        elif opt == "--installation" and run_idx + 1 < len(args):
+            scope_flags.extend((opt, args[run_idx + 1]))
+            run_idx += 2
+            continue
+        run_idx += 1
+
+    if run_idx >= len(args) or args[run_idx] != "run":
+        return None
+
+    idx = run_idx + 1
+    cmd_override: str | None = None
+    clean_opts: list[str] = []
+
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--":
+            idx += 1
+            break
+        if arg.startswith("--command="):
+            cmd_override = arg.split("=", 1)[1]
+            idx += 1
+            continue
+        if arg == "--command" and idx + 1 < len(args):
+            cmd_override = args[idx + 1]
+            idx += 2
+            continue
+        if not arg.startswith("-"):
+            break
+
+        clean_opts.append(arg)
+        if arg in {"--user", "--system"} or arg.startswith("--installation="):
+            scope_flags.append(arg)
+        elif arg == "--installation" and idx + 1 < len(args):
+            scope_flags.extend((arg, args[idx + 1]))
+
+        if arg in FLATPAK_VALUE_OPTS and idx + 1 < len(args):
+            clean_opts.append(args[idx + 1])
+            idx += 2
+            continue
+        idx += 1
+
+    if idx >= len(args):
+        return None
+
+    ref = args[idx]
+    app_args = args[idx + 1 :]
+    entrypoint = cmd_override or flatpak_default_command(ref, scope_flags)
+
+    return [
+        *args[: run_idx + 1],
+        "--filesystem=xdg-run/proxy-join",
+        "--filesystem=/opt/proxy:ro",
+        f"--command=/opt/proxy/{SCRIPT_NAME}",
+        *clean_opts,
+        ref,
+        entrypoint,
+        *app_args,
+    ]
+
+
+def exec_cmd(cmd: list[str]) -> NoReturn:
+    try:
+        os.execvp(cmd[0], cmd)
+    except FileNotFoundError:
+        sys.exit(f"{SCRIPT_NAME}: command not found: {cmd[0]}")
+    except OSError as exc:
+        sys.exit(f"{SCRIPT_NAME}: failed to execute {cmd[0]}: {exc}")
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        sys.exit(f"Usage: {SCRIPT_NAME} <command> [args...]")
+
+    if sys.argv[1] == "--daemon":
+        run_daemon()
+
+    cmd = sys.argv[1:]
+    if rewritten := rewrite_flatpak_cmd(cmd):
+        try:
+            ensure_tun0_up()
+        except RuntimeError as exc:
+            sys.exit(f"{SCRIPT_NAME}: {exc}")
+        exec_cmd(rewritten)
+
+    join_proxy_cgroup()
+    exec_cmd(cmd)
+
+
+if __name__ == "__main__":
+    main()
